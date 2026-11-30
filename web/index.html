@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>facturador-go · visor</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%227%22 fill=%22%239A4F08%22/%3E%3Ctext x=%2216%22 y=%2224%22 font-size=%2222%22 font-family=%22Georgia%22 font-style=%22italic%22 text-anchor=%22middle%22 fill=%22%23F4F1EA%22%3Eƒ%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="barra">
+  <div class="marca"><span class="logo">ƒ</span> facturador-go <small>servidor SUNAT en Go</small></div>
+  <div class="emp" id="emp">…</div>
+  <div class="pildoras">
+    <button type="button" class="pildora lupa-btn" id="bLupa" aria-pressed="false" data-lupa="lupa" title="Modo lupa (tecla L): pasa el mouse y te explica cada parte">🔍 Lupa</button>
+    <span class="pildora" id="amb" data-lupa="amb">—</span>
+    <span class="pildora" id="cert" data-lupa="cert">sin certificado</span>
+    <span class="pildora vivo" id="vivo" data-lupa="vivo"><i></i> en vivo</span>
+  </div>
+</header>
+
+<main class="rejilla">
+  <section class="col">
+    <article class="tarjeta">
+      <h2>Emitir</h2>
+      <form id="fEmitir" autocomplete="off">
+        <div class="seg" role="radiogroup" aria-label="Tipo" data-lupa="tipo">
+          <label><input type="radio" name="tipo" value="03" checked> Boleta</label>
+          <label><input type="radio" name="tipo" value="01"> Factura</label>
+          <label><input type="radio" name="tipo" value="07"> Nota de crédito</label>
+        </div>
+        <div class="solo-cv">
+          <div class="fila3">
+            <label data-lupa="tdoc">Doc.<select name="tdoc"><option value="1">DNI</option><option value="6">RUC</option><option value="0">Sin doc.</option></select></label>
+            <label data-lupa="ndoc">Número<input name="ndoc" value="12345678" inputmode="numeric"></label>
+          </div>
+          <label data-lupa="cliente">Cliente<input name="cliente" value="ROSA QUISPE"></label>
+          <div class="productos" id="productos" aria-label="Agregar producto"></div>
+          <table class="items" data-lupa="items"><thead><tr><th>Producto</th><th>Cant.</th><th>Precio</th><th></th></tr></thead><tbody id="items"></tbody></table>
+          <div class="totales" id="totales" data-lupa="totales"></div>
+          <label class="check" data-lupa="enviar"><input type="checkbox" name="enviar" checked> Enviar a SUNAT al firmar</label>
+        </div>
+        <div class="solo-nc" id="ncElegir" data-lupa="nc-elegir"></div>
+        <button class="pri" type="submit" id="bEmitir" data-lupa="emitir">Firmar y enviar</button>
+        <p class="msg" id="mEmitir" role="status"></p>
+      </form>
+    </article>
+
+    <article class="tarjeta">
+      <h2 data-lupa="certificado">Certificado digital</h2>
+      <div id="certInfo" class="kv"></div>
+      <form id="fCert">
+        <label>Archivo .pfx, .p12 o .pem<input type="file" name="archivo" accept=".pfx,.p12,.pem"></label>
+        <label>Clave del .pfx<input type="password" name="clave" autocomplete="off"></label>
+        <div class="acciones"><button type="submit">Subir</button><button type="button" id="bCertPrueba">Usar el de prueba</button></div>
+        <p class="msg" id="mCert" role="status"></p>
+      </form>
+    </article>
+
+    <article class="tarjeta">
+      <h2 data-lupa="webhooks">Webhooks</h2>
+      <ul class="lista" id="whs"></ul>
+      <form id="fWh" class="enlinea"><input name="url" placeholder="https://mitienda.pe/webhooks/sunat" required><button type="submit">Agregar</button></form>
+      <p class="msg" id="mWh" role="status"></p>
+    </article>
+  </section>
+
+  <section class="col ancha">
+    <article class="tarjeta">
+      <div class="cab">
+        <h2 data-lupa="comprobantes">Comprobantes</h2>
+        <div class="filtros" id="filtros">
+          <button data-f="" aria-pressed="true">Todos</button><button data-f="03">Boletas</button><button data-f="01">Facturas</button>
+          <button data-f="07">Notas</button>
+        </div>
+      </div>
+      <table class="docs"><thead><tr><th>Número</th><th>Cliente</th><th class="num">Total</th><th>Estado</th><th>Hora</th></tr></thead>
+        <tbody id="docs"><tr><td colspan="5" class="vacio">Cargando…</td></tr></tbody></table>
+    </article>
+
+    <div class="dos">
+      <article class="tarjeta">
+        <h2 data-lupa="eventos">Emisor de status <small>eventos en vivo (SSE)</small></h2>
+        <ol class="eventos" id="eventos"></ol>
+      </article>
+      <article class="tarjeta">
+        <h2 data-lupa="recibidos">La tienda recibió <small>webhooks verificados</small></h2>
+        <ol class="eventos" id="recibidos"></ol>
+      </article>
+    </div>
+  </section>
+</main>
+
+<dialog id="det" aria-labelledby="detTitulo">
+  <div class="det-cab">
+    <div><h2 id="detTitulo">—</h2><p id="detSub" class="sub"></p></div>
+    <button class="cerrar" id="detCerrar" aria-label="Cerrar">×</button>
+  </div>
+  <nav class="tabs" id="tabs">
+    <button data-t="recorrido" data-lupa="tab-recorrido" aria-selected="true">Recorrido</button><button data-t="xml" data-lupa="tab-xml">XML firmado</button>
+    <button data-t="cdr" data-lupa="tab-cdr">CDR</button><button data-t="pdf" data-lupa="tab-pdf">PDF</button><button data-t="soap" data-lupa="tab-soap">SOAP</button>
+    <button data-t="nc" data-lupa="tab-nc" id="tabNC" hidden>Nota de crédito</button>
+  </nav>
+  <div class="det-cuerpo" id="detCuerpo"></div>
+  <div class="det-pie" id="detAcciones"></div>
+</dialog>
+
+<script src="lupa.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

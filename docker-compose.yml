@@ -1,0 +1,20 @@
+# Levanta facturador-go en http://localhost:18090 con la Bodega Doña Rosa (modo demo, SUNAT beta).
+#   docker compose up -d --build
+services:
+  facturador:
+    build: .
+    image: facturador-go
+    container_name: facturador
+    ports:
+      - "18090:18090"
+    volumes:
+      - datos:/datos            # empresas, comprobantes, llave maestra y tokens: sobreviven a los reinicios
+    restart: unless-stopped
+    # Para producción (sin la bodega de demostración), quita el «#» de estas líneas:
+    # command: ["-demo=false"]
+    # environment:
+    #   FACTURADOR_ADMIN: "adm_cambia-esto-por-un-token-largo"
+    #   FACTURADOR_LLAVE: "pega-aqui-32-bytes-en-base64"
+
+volumes:
+  datos:

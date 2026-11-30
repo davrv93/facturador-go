@@ -1,0 +1,4 @@
+bin/
+datos/
+*.pfx
+salida-beta/
