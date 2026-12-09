@@ -1,0 +1,881 @@
+openapi: 3.1.0
+info:
+  title: facturador-go
+  version: "1.0"
+  summary: Servidor de facturación electrónica para SUNAT escrito en Go.
+  description: |
+    Reconstruye en Go lo que hace Greenter: arma el XML UBL 2.1, lo firma (XMLDSig), lo envía a SUNAT por SOAP,
+    lee el CDR y entrega la representación impresa (PDF A4 o ticket con QR). Encima agrega webhooks firmados con
+    HMAC y un emisor de status en vivo (SSE).
+
+    **Autenticación.** Cada empresa tiene su token (`fgo_…`). Va en la cabecera `Authorization: Bearer fgo_…`.
+    `EventSource` y los enlaces a PDF no pueden mandar cabeceras, así que también se acepta `?token=`.
+    En modo demo, `GET /api/demo` entrega el token de la empresa de prueba (RUC 20000000001, SUNAT beta).
+
+    **Límites.** `POST /api/comprobantes`, `POST /api/documentos/{id}/anular` y `POST /api/demo/alterar` aceptan
+    12 llamadas por minuto por IP y 600 por día por empresa. Lo que pasa de ahí se responde 429 sin llegar a SUNAT.
+
+    **Errores.** Siempre `{"error": "…", "detalles": ["…"]}`. Los JSON de entrada rechazan campos desconocidos.
+
+    **Resumen diario y baja (RC/RA).** El XML y el cliente SOAP existen en los paquetes `ubl` y `sunat`
+    (`ubl.Resumen`, `sunat.EnviarResumen`, `sunat.ConsultarTicket`), pero el servidor todavía no les da ruta.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: http://localhost:18090
+    description: Local (facturador servir)
+tags:
+  - name: Servicio
+    description: Salud y modo demostración
+  - name: Empresa
+    description: Datos del emisor, ambiente y usuario SOL
+  - name: Certificado
+    description: Certificado digital con el que se firma
+  - name: Comprobantes
+    description: Emitir, consultar, reenviar y anular
+  - name: Archivos
+    description: XML, ZIP, CDR, PDF y QR de cada comprobante
+  - name: Eventos
+    description: Emisor de status en vivo (SSE)
+  - name: Webhooks
+    description: Avisos firmados con HMAC a tu tienda
+  - name: Demo
+    description: Herramientas de clase (solo beta)
+
+security:
+  - token: []
+
+paths:
+  /api/salud:
+    get:
+      operationId: salud
+      tags: [Servicio]
+      summary: Estado del servidor
+      security: []
+      responses:
+        "200":
+          description: El servidor responde.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+                  servicio: { type: string, example: facturador-go }
+                  desde: { type: string, format: date-time }
+                  demo: { type: boolean, description: Si el modo demostración está activo }
+
+  /api/demo:
+    get:
+      operationId: tokenDemo
+      tags: [Servicio]
+      summary: Token de la empresa de demostración
+      description: Solo con `servir -demo` (activo por defecto). Para clases y pruebas locales.
+      security: []
+      responses:
+        "200":
+          description: Token de la empresa demo.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: { type: string, example: fgo_xxxxxxxxxxxxxxxx }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /api/empresas:
+    post:
+      operationId: crearEmpresa
+      tags: [Empresa]
+      summary: Crear una empresa (administrador)
+      description: Requiere el token de administrador (`datos/.token-admin` o `FACTURADOR_ADMIN`). Devuelve el token de la empresa una sola vez.
+      security:
+        - admin: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EmpresaEntrada" }
+      responses:
+        "201":
+          description: Empresa creada.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  empresa: { $ref: "#/components/schemas/Empresa" }
+                  token: { type: string, example: fgo_xxxxxxxxxxxxxxxx }
+                  aviso: { type: string, example: "guarda el token: no se vuelve a mostrar" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+
+  /api/empresa:
+    get:
+      operationId: verEmpresa
+      tags: [Empresa]
+      summary: Ver la empresa del token
+      responses:
+        "200":
+          description: Datos públicos de la empresa (sin la clave SOL).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Empresa" }
+        "401": { $ref: "#/components/responses/Error" }
+    put:
+      operationId: editarEmpresa
+      tags: [Empresa]
+      summary: Editar la empresa
+      description: Todos los campos son opcionales; solo cambia lo que mandes. La clave SOL se guarda cifrada con AES-GCM.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                razon_social: { type: string }
+                nombre_comercial: { type: string }
+                direccion: { $ref: "#/components/schemas/Direccion" }
+                ambiente: { type: string, enum: [beta, produccion] }
+                usuario_sol: { type: string }
+                clave_sol: { type: string, format: password }
+            example:
+              razon_social: IYAMINI PERFUMES (DEMO)
+              nombre_comercial: IYAMINI
+      responses:
+        "200":
+          description: Empresa actualizada.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Empresa" }
+        "400": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+
+  /api/certificado:
+    get:
+      operationId: verCertificado
+      tags: [Certificado]
+      summary: Ver el certificado instalado
+      responses:
+        "200":
+          description: Datos del certificado.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Certificado" }
+        "404": { $ref: "#/components/responses/Error" }
+    post:
+      operationId: subirCertificado
+      tags: [Certificado]
+      summary: Subir un certificado (.pfx, .p12 o .pem)
+      description: |
+        Multipart con `archivo` y `clave`, o el archivo crudo en el cuerpo con `?clave=`. Exige RSA de 2048 bits o más,
+        vigente y con la llave que corresponde al certificado. Se guarda cifrado.
+      parameters:
+        - name: clave
+          in: query
+          description: Clave del .pfx cuando el archivo va crudo en el cuerpo.
+          schema: { type: string, format: password }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [archivo]
+              properties:
+                archivo: { type: string, format: binary }
+                clave: { type: string, format: password }
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: Certificado instalado.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Certificado" }
+        "400": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+
+  /api/certificado/prueba:
+    post:
+      operationId: usarCertificadoPrueba
+      tags: [Certificado]
+      summary: Usar el certificado de prueba integrado
+      description: Sirve solo para SUNAT beta.
+      responses:
+        "200":
+          description: Certificado de prueba instalado.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Certificado" }
+        "422": { $ref: "#/components/responses/Error" }
+
+  /api/comprobantes:
+    post:
+      operationId: emitirComprobante
+      tags: [Comprobantes]
+      summary: Emitir factura, boleta o nota de crédito
+      description: |
+        Valida, numera, arma el XML UBL 2.1, lo firma y (salvo `enviar=false`) lo envía a SUNAT con `sendBill`.
+        Un comprobante inválido no gasta número. Si no mandas `correlativo`, el servidor toma el siguiente de la serie.
+        El precio de cada ítem va **con IGV**: el servidor calcula valor de venta, IGV, totales y la leyenda en letras.
+      parameters:
+        - name: enviar
+          in: query
+          description: "`false` solo firma y guarda, sin llamar a SUNAT."
+          schema: { type: boolean, default: true }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ComprobanteEntrada" }
+            examples:
+              boleta:
+                summary: Boleta a una persona con DNI (pedido de IYAMINI)
+                value:
+                  tipo: "03"
+                  serie: BIY1
+                  correlativo: 4101
+                  cliente: { tipo_doc: "1", num_doc: "47281936", razon_social: LUCÍA FERNÁNDEZ }
+                  items:
+                    - { codigo: 9PM-FRASCO, descripcion: Frasco — Afnan 9 PM, cantidad: 1, precio: 130 }
+                    - { codigo: HAWAS-ICE-3ML, descripcion: Decant 3ml — Rasasi Hawas Ice, cantidad: 1, precio: 10 }
+              factura:
+                summary: Factura a una empresa con RUC
+                value:
+                  tipo: "01"
+                  serie: FGO1
+                  cliente: { tipo_doc: "6", num_doc: "20123456789", razon_social: EMPRESA DE PRUEBA S.A.C. }
+                  items:
+                    - { codigo: ACT-1L, descripcion: Aceite Primor 1 L, cantidad: 12, precio: 11.5 }
+              nota_credito:
+                summary: Nota de crédito por devolución de un ítem (motivo 07)
+                value:
+                  tipo: "07"
+                  serie: BNC1
+                  cliente: { tipo_doc: "1", num_doc: "47281936", razon_social: LUCÍA FERNÁNDEZ }
+                  items:
+                    - { codigo: HAWAS-ICE-3ML, descripcion: Decant 3ml — Rasasi Hawas Ice, cantidad: 1, precio: 10 }
+                  doc_afectado_tipo: "03"
+                  doc_afectado_numero: BIY1-4101
+                  cod_motivo: "07"
+                  des_motivo: DEVOLUCIÓN POR ÍTEM
+      responses:
+        "201":
+          description: Registrado (y aceptado u observado por SUNAT si se envió).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DocumentoCompleto" }
+        "200":
+          description: Registrado, pero SUNAT lo rechazó o hubo un error. El campo `estado` lo dice.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DocumentoCompleto" }
+        "400": { $ref: "#/components/responses/Error" }
+        "409":
+          description: Ese número ya existe.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422":
+          description: No pasó la validación (no gastó número ni llamó a SUNAT).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example:
+                error: el comprobante no pasó la validación
+                detalles: ["la serie de una factura empieza con F y tiene 4 caracteres (F001)", "la factura exige que el cliente tenga RUC (tipo_doc 6)"]
+        "429": { $ref: "#/components/responses/Limite" }
+
+  /api/documentos:
+    get:
+      operationId: listarDocumentos
+      tags: [Comprobantes]
+      summary: Listar los documentos de la empresa
+      parameters:
+        - name: clase
+          in: query
+          schema: { type: string, example: comprobante }
+        - name: estado
+          in: query
+          schema: { $ref: "#/components/schemas/Estado" }
+      responses:
+        "200":
+          description: Lista, del más reciente al más antiguo.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Documento" }
+
+  /api/documentos/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    get:
+      operationId: verDocumento
+      tags: [Comprobantes]
+      summary: Detalle de un documento
+      description: Incluye el historial de estados, los intercambios SOAP con SUNAT (clave SOL tapada) y el comprobante original.
+      responses:
+        "200":
+          description: Detalle.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DocumentoCompleto" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /api/documentos/{id}/enviar:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    post:
+      operationId: reenviarDocumento
+      tags: [Comprobantes]
+      summary: Reenviar a SUNAT
+      description: Para documentos en `firmado`, `pendiente_envio` o `error`.
+      responses:
+        "200":
+          description: Resultado del envío.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DocumentoCompleto" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /api/documentos/{id}/anular:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    post:
+      operationId: anularDocumento
+      tags: [Comprobantes]
+      summary: Anular con nota de crédito motivo 01
+      description: |
+        Emite una nota de crédito por el total (motivo 01, «Anulación de la operación») y, si SUNAT la acepta,
+        marca el original como `anulado`. Es síncrono: no usa la cola de SUNAT. El cuerpo es opcional.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                motivo: { type: string, example: ANULACION DE LA OPERACION }
+      responses:
+        "201":
+          description: La nota de crédito emitida.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DocumentoCompleto" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Limite" }
+
+  /api/documentos/{id}/{archivo}:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+      - name: archivo
+        in: path
+        required: true
+        description: |
+          `xml` (firmado) · `zip` (lo enviado a SUNAT) · `cdr` (XML de la constancia) · `cdr.zip` · `pdf` · `qr.png`
+        schema:
+          type: string
+          enum: [xml, zip, cdr, cdr.zip, pdf, qr.png]
+      - name: formato
+        in: query
+        description: Solo para `pdf`.
+        schema: { type: string, enum: [a4, ticket], default: a4 }
+      - name: descargar
+        in: query
+        description: "Con cualquier valor, responde como descarga (`Content-Disposition: attachment`)."
+        schema: { type: string }
+    get:
+      operationId: descargarArchivo
+      tags: [Archivos]
+      summary: Descargar un archivo del comprobante
+      responses:
+        "200":
+          description: El archivo.
+          content:
+            application/xml: { schema: { type: string } }
+            application/zip: { schema: { type: string, format: binary } }
+            application/pdf: { schema: { type: string, format: binary } }
+            image/png: { schema: { type: string, format: binary } }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+
+  /api/eventos:
+    get:
+      operationId: eventosEnVivo
+      tags: [Eventos]
+      summary: Emisor de status en vivo (Server-Sent Events)
+      description: |
+        Flujo `text/event-stream` con cada cambio de estado de los documentos de la empresa. Empieza con un evento
+        `hola` y manda un latido cada 20 s. Con `EventSource` usa `?token=`, porque no admite cabeceras.
+
+        Eventos: `comprobante.registrado`, `.firmado`, `.enviado`, `.aceptado`, `.observado`, `.rechazado`,
+        `.error`, `.pendiente`, `.anulado`.
+      parameters:
+        - name: token
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Flujo de eventos.
+          content:
+            text/event-stream:
+              schema: { type: string }
+              example: |
+                event: hola
+                data: {"ruc":"20000000001"}
+
+                id: ev_x1y2
+                event: comprobante.aceptado
+                data: {"id":"ev_x1y2","tipo":"comprobante.aceptado","ruc":"20000000001","fecha":"2026-12-01T19:24:51-05:00","datos":{"numero":"BIY1-4101","estado":"aceptado"}}
+
+  /api/webhooks:
+    get:
+      operationId: listarWebhooks
+      tags: [Webhooks]
+      summary: Listar webhooks
+      responses:
+        "200":
+          description: Suscripciones (sin el secreto).
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Webhook" }
+    post:
+      operationId: crearWebhook
+      tags: [Webhooks]
+      summary: Crear un webhook
+      description: |
+        Cada aviso llega con `X-Facturador-Firma: sha256=HMAC(secreto, fecha.cuerpo)` y se reintenta a 1 s, 5 s y 25 s.
+        El secreto se muestra **una sola vez**.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [url]
+              properties:
+                url: { type: string, format: uri, example: https://mitienda.pe/webhooks/sunat }
+                eventos:
+                  type: array
+                  items: { type: string }
+                  default: ["*"]
+                  example: [comprobante.aceptado, comprobante.rechazado]
+      responses:
+        "201":
+          description: Webhook creado.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Webhook"
+                  - type: object
+                    properties:
+                      secreto: { type: string, example: whsec_xxxxxxxxxxxxxxxx }
+                      aviso: { type: string }
+        "400": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+
+  /api/webhooks/{id}:
+    delete:
+      operationId: borrarWebhook
+      tags: [Webhooks]
+      summary: Borrar un webhook
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, example: wh_abc123 }
+      responses:
+        "204": { description: Borrado. }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /api/webhooks/{id}/probar:
+    post:
+      operationId: probarWebhook
+      tags: [Webhooks]
+      summary: Enviar un aviso de prueba
+      description: Manda el evento `webhook.prueba` y devuelve cómo le fue a la entrega.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Resultado de la entrega.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Entrega" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /api/entregas:
+    get:
+      operationId: listarEntregas
+      tags: [Webhooks]
+      summary: Últimas 50 entregas de webhooks
+      responses:
+        "200":
+          description: Registro de entregas.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Entrega" }
+
+  /api/demo/alterar:
+    post:
+      operationId: experimentoAlterar
+      tags: [Demo]
+      summary: Experimento «cambia una letra»
+      description: |
+        Firma una boleta de una línea, le cambia la última letra a la primera palabra de la descripción DESPUÉS de
+        firmar y la envía a SUNAT beta. SUNAT responde 2335 («documento alterado»). No se guarda. Solo en beta.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                descripcion: { type: string, maxLength: 120, example: Perfume Afnan 9 PM }
+      responses:
+        "200":
+          description: Resultado del experimento.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  original: { type: string, example: Perfume }
+                  alterado: { type: string, example: Perfums }
+                  hash_original: { type: string }
+                  hash_alterado: { type: string }
+                  codigo: { type: string, example: "2335" }
+                  mensaje: { type: string, example: "El documento electrónico ingresado ha sido alterado - Detalle: Incorrect reference digest value" }
+                  aceptado: { type: boolean, example: false }
+                  ms: { type: integer, example: 79 }
+                  comprobante: { type: string, example: BALT-8401027 }
+        "422": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Limite" }
+
+  /api/demo/recibidos:
+    get:
+      operationId: recibidosDemo
+      tags: [Demo]
+      summary: Lo que recibió la tienda de demostración
+      description: Los últimos 40 webhooks que recibió el receptor `/demo/tienda/webhook`, con su firma verificada.
+      responses:
+        "200":
+          description: Avisos recibidos.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    recibido: { type: string, format: date-time }
+                    firma_valida: { type: boolean }
+                    evento: { type: string, example: comprobante.aceptado }
+                    entrega: { type: string }
+                    ruc: { type: string }
+                    datos: { type: object }
+
+  /demo/tienda/webhook:
+    post:
+      operationId: receptorDemo
+      tags: [Demo]
+      summary: Receptor de webhooks de demostración («la tienda»)
+      description: |
+        Hace de tienda: recibe el aviso, verifica `X-Facturador-Firma` con el secreto del webhook y lo guarda en memoria.
+        Responde 401 si la firma no es válida.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Evento" }
+      responses:
+        "200":
+          description: Firma válida.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+        "401": { $ref: "#/components/responses/Error" }
+
+components:
+  securitySchemes:
+    token:
+      type: http
+      scheme: bearer
+      bearerFormat: fgo_…
+      description: Token de la empresa. En modo demo lo da `GET /api/demo`.
+    admin:
+      type: http
+      scheme: bearer
+      description: Token de administrador (`datos/.token-admin` o `FACTURADOR_ADMIN`).
+
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      description: Nombre SUNAT del documento, RUC-TIPO-SERIE-CORRELATIVO.
+      schema: { type: string, example: 20000000001-03-BIY1-4101 }
+
+  responses:
+    Error:
+      description: Error.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Limite:
+      description: Demasiados envíos seguidos.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: "demasiados envíos seguidos: espera un minuto" }
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        error: { type: string }
+        detalles:
+          type: array
+          items: { type: string }
+
+    Estado:
+      type: string
+      enum: [registrado, firmado, enviando, pendiente_envio, aceptado, observado, rechazado, error, anulado]
+
+    Direccion:
+      type: object
+      properties:
+        ubigeo: { type: string, example: "150130" }
+        departamento: { type: string, example: LIMA }
+        provincia: { type: string, example: LIMA }
+        distrito: { type: string, example: SAN BORJA }
+        urbanizacion: { type: string }
+        direccion: { type: string, example: CALLE DE EJEMPLO 123 }
+        cod_local: { type: string, example: "0000" }
+        codigo_pais: { type: string, example: PE }
+
+    EmpresaEntrada:
+      type: object
+      additionalProperties: false
+      required: [ruc, razon_social, ambiente, usuario_sol, clave_sol]
+      properties:
+        ruc: { type: string, pattern: "^\\d{11}$", example: "20000000001" }
+        razon_social: { type: string, example: BODEGA DOÑA ROSA E.I.R.L. }
+        nombre_comercial: { type: string }
+        direccion: { $ref: "#/components/schemas/Direccion" }
+        email: { type: string, format: email }
+        telefono: { type: string }
+        ambiente: { type: string, enum: [beta, produccion] }
+        usuario_sol: { type: string, example: MODDATOS }
+        clave_sol: { type: string, format: password, example: moddatos }
+
+    Empresa:
+      type: object
+      properties:
+        ruc: { type: string }
+        razon_social: { type: string }
+        nombre_comercial: { type: string }
+        direccion: { $ref: "#/components/schemas/Direccion" }
+        ambiente: { type: string, enum: [beta, produccion] }
+        usuario_sol: { type: string }
+        certificado: { $ref: "#/components/schemas/Certificado" }
+        series:
+          type: object
+          description: Último correlativo por TIPO-SERIE.
+          additionalProperties: { type: integer }
+          example: { "03-BIY1": 4101, "07-BNC1": 1 }
+
+    Certificado:
+      type: object
+      properties:
+        sujeto: { type: string }
+        emisor: { type: string }
+        ruc: { type: string }
+        serie: { type: string }
+        huella_sha256: { type: string }
+        desde: { type: string, format: date-time }
+        hasta: { type: string, format: date-time }
+        dias_restantes: { type: integer }
+        vigente: { type: boolean }
+        autofirmado: { type: boolean }
+        bits_llave: { type: integer, example: 2048 }
+        de_prueba: { type: boolean }
+
+    Cliente:
+      type: object
+      required: [tipo_doc, razon_social]
+      properties:
+        tipo_doc:
+          type: string
+          description: "Catálogo 06: 0 sin documento, 1 DNI, 4 carné de extranjería, 6 RUC, 7 pasaporte"
+          example: "1"
+        num_doc: { type: string, example: "47281936" }
+        razon_social: { type: string, example: LUCÍA FERNÁNDEZ }
+        direccion: { type: string }
+        email: { type: string, format: email }
+
+    Item:
+      type: object
+      required: [descripcion, cantidad, precio]
+      properties:
+        codigo: { type: string, example: 9PM-FRASCO }
+        descripcion: { type: string, example: Frasco — Afnan 9 PM }
+        unidad: { type: string, description: "NIU = unidad (bienes), ZZ = servicio", default: NIU }
+        cantidad: { type: number, exclusiveMinimum: 0, example: 1 }
+        precio: { type: number, description: Precio unitario CON IGV, example: 130 }
+        afectacion:
+          type: string
+          description: "Catálogo 07: 10 gravado, 20 exonerado, 30 inafecto"
+          default: "10"
+
+    ComprobanteEntrada:
+      type: object
+      required: [tipo, serie, cliente, items]
+      properties:
+        tipo:
+          type: string
+          description: "01 factura, 03 boleta, 07 nota de crédito"
+          enum: ["01", "03", "07"]
+        serie: { type: string, pattern: "^[A-Z0-9]{4}$", example: BIY1 }
+        correlativo: { type: integer, description: "Opcional. Sin él, el servidor toma el siguiente de la serie." }
+        fecha_emision: { type: string, format: date-time, description: "Opcional. Por defecto, ahora." }
+        moneda: { type: string, default: PEN }
+        tipo_operacion: { type: string, default: "0101" }
+        cliente: { $ref: "#/components/schemas/Cliente" }
+        items:
+          type: array
+          minItems: 1
+          items: { $ref: "#/components/schemas/Item" }
+        observacion: { type: string }
+        doc_afectado_tipo: { type: string, description: Solo nota de crédito, example: "03" }
+        doc_afectado_numero: { type: string, description: Solo nota de crédito, example: BIY1-4101 }
+        cod_motivo:
+          type: string
+          description: "Solo nota de crédito. Catálogo 09: 01 anulación, 02 error en el RUC, 04 descuento global, 05 descuento por ítem, 06 devolución total, 07 devolución por ítem, 09 disminución en el valor, 10 otros conceptos"
+        des_motivo: { type: string }
+
+    CDR:
+      type: object
+      properties:
+        codigo: { type: string, description: "0 aceptado · 2000–3999 rechazado · 4000+ observación", example: "0" }
+        descripcion: { type: string, example: "La Boleta numero BIY1-4101, ha sido aceptada" }
+        notas:
+          type: array
+          items: { type: string }
+
+    Documento:
+      type: object
+      properties:
+        id: { type: string, example: 20000000001-03-BIY1-4101 }
+        clase: { type: string, example: comprobante }
+        tipo: { type: string, example: "03" }
+        numero: { type: string, example: BIY1-4101 }
+        cliente: { type: string, example: LUCÍA FERNÁNDEZ }
+        total: { type: number, example: 140 }
+        estado: { $ref: "#/components/schemas/Estado" }
+        hash: { type: string, example: 2/BZvvPzTZfxO6XktO3p4dCr/hg= }
+        cdr: { $ref: "#/components/schemas/CDR" }
+        error:
+          type: object
+          properties:
+            codigo: { type: string }
+            mensaje: { type: string }
+        ultimo_paso: { type: string }
+        creado: { type: string, format: date-time }
+        actualizado: { type: string, format: date-time }
+        enlaces:
+          type: object
+          properties:
+            detalle: { type: string }
+            xml: { type: string }
+            cdr: { type: string }
+            pdf: { type: string }
+
+    DocumentoCompleto:
+      allOf:
+        - $ref: "#/components/schemas/Documento"
+        - type: object
+          properties:
+            intentos: { type: integer }
+            historial:
+              type: array
+              items:
+                type: object
+                properties:
+                  fecha: { type: string, format: date-time }
+                  estado: { $ref: "#/components/schemas/Estado" }
+                  detalle: { type: string }
+            intercambios:
+              type: array
+              description: Lo que se habló con SUNAT. La clave SOL nunca aparece.
+              items:
+                type: object
+                properties:
+                  operacion: { type: string, example: sendBill }
+                  endpoint: { type: string }
+                  solicitud: { type: string }
+                  respuesta: { type: string }
+                  http_status: { type: integer, example: 200 }
+                  duracion_ns: { type: integer, example: 259000000 }
+            comprobante:
+              description: El comprobante tal como se emitió, con los montos calculados (op_gravadas, igv, total, leyenda…).
+              type: object
+
+    Webhook:
+      type: object
+      properties:
+        id: { type: string, example: wh_abc123 }
+        url: { type: string, format: uri }
+        eventos:
+          type: array
+          items: { type: string }
+        activo: { type: boolean }
+        creado: { type: string, format: date-time }
+
+    Entrega:
+      type: object
+      properties:
+        id: { type: string }
+        webhook_id: { type: string }
+        evento_id: { type: string }
+        evento: { type: string }
+        documento: { type: string }
+        url: { type: string }
+        intento: { type: integer }
+        status: { type: integer, example: 200 }
+        error: { type: string }
+        ms: { type: integer }
+        fecha: { type: string, format: date-time }
+
+    Evento:
+      type: object
+      properties:
+        id: { type: string }
+        tipo: { type: string, example: comprobante.aceptado }
+        ruc: { type: string }
+        fecha: { type: string, format: date-time }
+        datos: { type: object }

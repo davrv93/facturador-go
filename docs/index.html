@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>facturador-go · API</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css">
+<style>
+  body { margin: 0; background: #faf8f4; }
+  .topbar { display: none; }
+  .aviso { font: 14px/1.5 system-ui, sans-serif; background: #9a4f08; color: #fff; padding: 10px 24px; }
+  .aviso code { background: rgba(255,255,255,.18); padding: 1px 6px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<div class="aviso" id="aviso">Buscando el facturador en <code>http://localhost:18090</code>…</div>
+<div id="swagger"></div>
+<script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+<script>
+// Swagger UI sobre docs/openapi.yaml. Si el facturador corre en modo demo, toma su token solo.
+const tokenDemo = fetch("http://localhost:18090/api/demo").then((r) => r.json());
+const ui = SwaggerUIBundle({
+  url: "openapi.yaml", dom_id: "#swagger", deepLinking: true, docExpansion: "list",
+  defaultModelsExpandDepth: 0, tryItOutEnabled: true, displayRequestDuration: true,
+  onComplete: () => tokenDemo.then((d) => d.token && ui.authActions.authorize({
+    token: { name: "token", schema: { type: "http", scheme: "bearer" }, value: d.token } })).catch(() => {}),
+});
+tokenDemo.then((d) => {
+  if (!d.token) throw new Error(d.error || "sin token");
+  document.getElementById("aviso").innerHTML = "Conectado al facturador en <code>http://localhost:18090</code> · token de la empresa demo ya cargado (SUNAT beta). «Try it out» llama de verdad.";
+}).catch((e) => {
+  document.getElementById("aviso").innerHTML = "El facturador no responde en <code>localhost:18090</code>: arráncalo con <code>./bin/facturador servir</code> para probar las rutas (" + e.message + ").";
+});
+</script>
+</body>
+</html>
